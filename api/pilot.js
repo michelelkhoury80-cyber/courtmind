@@ -127,6 +127,7 @@ module.exports=async function handler(req,res){
  if(req.method!=='POST'){res.setHeader('Allow','POST');return res.status(405).json({error:'POST required'});}
  if(!process.env.COURTMIND_TEST_TOKEN)return res.status(503).json({error:'Pilot is not configured.'});
  if(!authorized(req.headers.authorization,process.env.COURTMIND_TEST_TOKEN))return res.status(401).json({error:'Invalid test access token.'});
+ if(req.query?.mode==='coach')return res.status(200).json({match:{home:'Sagesse',away:'Antonine',date:'2026-12-05',source:video,reference:'User-supplied OrcaScore scoring timeline; manually transcribed, not independently authenticated.'},events:scoringReference,videoScope:'Opening 3:47 recording only',verification:'scoring-reference-only'});
  if(req.query?.mode==='statistics')return res.status(200).json({report:statisticsReport(),verification:'statistics-only',videoStatus:'not-requested'});
  if(!process.env.GEMINI_API_KEY)return res.status(503).json({error:'Video engine is not configured.'});
  const raw=req.query?.start;
