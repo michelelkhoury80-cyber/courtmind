@@ -1,43 +1,71 @@
 const {timingSafeEqual}=require('node:crypto');
 const video='https://www.youtube.com/watch?v=ayuFpS4Y0Es';
-const prompt='Experimental basketball scouting pilot. Verify that the video actually depicts Sagesse vs Antonine. If unavailable or unrelated, state that and stop. Inspect visible gameplay, not merely commentary. Identify up to 10 clearly visible sequences with video timestamps, team, defensive scheme (man-to-man, zone, box-and-one, rover, press or unknown), offensive action, observed outcome, evidence and uncertainty. Distinguish observations from hypotheses. Do not extrapolate possession counts or efficiency to the full match. Do not infer coaching intention or invent timestamps. Note camera cuts, replays, missing coverage and uncertain player identities. Finish with what needs independent review. Label the entire report unverified AI output.';
-function sequences(output){
- return [...output.matchAll(/START_VIDEO_SEC\s*:\s*(\d+(?:\.\d+)?)\s*\**\s*(?:[-,;]\s*)?(?:\*\*)?\s*END_VIDEO_SEC\s*:\s*(\d+(?:\.\d+)?)/gi)].map(m=>({start:Number(m[1]),end:Number(m[2])}));
+const teams=['SAG','CAS','UNKNOWN'];
+const kinds=['live','partial','replay','stoppage'];
+const schemes=['man-to-man','zone','box-and-one','rover','press','transition','unknown','not-applicable'];
+const outcomes=['made-shot','missed-shot','blocked-shot','turnover','foul','free-throws','retained','unknown','not-applicable'];
+const enumOf=values=>({type:'string',enum:values});
+const str={type:'string'};
+const offset={type:'integer',minimum:0,maximum:180};
+const fields={startOffset:offset,endOffset:offset,kind:enumOf(kinds),quarter:str,gameClockStart:str,gameClockEnd:str,scoreStart:str,scoreEnd:str,offense:enumOf(teams),defense:enumOf(teams),scheme:enumOf(schemes),screenerTeam:enumOf([...teams,'NONE']),ballHandlerTeam:enumOf(teams),shooterTeam:enumOf([...teams,'NONE']),blockerTeam:enumOf([...teams,'NONE']),outcome:enumOf(outcomes),action:str,evidence:str,uncertainty:str};
+const schema={type:'object',properties:{scoreboardCodes:str,segments:{type:'array',items:{type:'object',properties:fields,required:Object.keys(fields)}},limitations:str},required:['scoreboardCodes','segments','limitations']};
+const fmt=n=>Math.floor(n/60)+':'+String(n%60).padStart(2,'0');
+function parsePass(output){
+ try{const v=JSON.parse(output);if(!v||!Array.isArray(v.segments)||typeof v.scoreboardCodes!=='string'||typeof v.limitations!=='string')return null;return v;}catch{return null;}
 }
-function assessReport(output,start,end){
- const issues=[];
- const code=output.match(/^\s*(?:\*\*)?SCOREBOARD_CODES(?:\*\*)?\s*:\s*(?:\*\*)?([A-Z]{2,6}|UNKNOWN)\s*(?:\/|vs\.?|,)\s*([A-Z]{2,6}|UNKNOWN)/im);
- if(!code||[code[1],code[2]].sort().join('/')!=='CAS/SAG')issues.push('Expected scoreboard identifiers SAG and CAS were not both reported.');
- if(/\b(?:al[- ]?riyadi|sporting al riyadi|RIY)\b/i.test(output))issues.push('Unexpected opponent identity in the report.');
- const seq=sequences(output);
- const stamps=[...output.matchAll(/(?:START_VIDEO_SEC|END_VIDEO_SEC)\s*:\s*(\d+(?:\.\d+)?)/gi)];
- if(!seq.length||stamps.length!==seq.length*2)issues.push('Missing or unpaired structured sequence timestamps.');
- if(seq.some(x=>x.start<start||x.end>end||x.end<=x.start))issues.push('Invalid or out-of-window sequence interval.');
- if(seq.some((x,i)=>i>0&&x.start<seq[i-1].end))issues.push('Overlapping or out-of-order sequence intervals.');
- for(const line of output.split(/\r?\n/)){
-  if(/\breplay\b/i.test(line)){
-   for(const m of line.matchAll(/(?<!\d)(\d{1,3}):([0-5]\d)(?!\d)/g)){
-    const t=Number(m[1])*60+Number(m[2]);
-    if(t<start||t>end){issues.push('Replay reference outside selected source interval: '+m[0]+'.');break;}
-   }
-  }
-  if(/\b(?:white|blue)\b.*\b(?:sets?|setting)\b.*\bscreen\b.*\b(?:white|blue)\b/i.test(line)){
-   const colors=[...line.matchAll(/\b(white|blue)\b/gi)].map(m=>m[1].toLowerCase());
-   if(new Set(colors).size>1)issues.push('Possible opposing-team screen attribution; review the sequence.');
-  }
-  if(/(?:\bOutcome\b|\bResult\b).*?(?:turnover|held ball|foul).*(?:\/|\bor\b).*(?:turnover|held ball|foul)/i.test(line))issues.push('Ambiguous possession outcome: do not count as a confirmed stop or turnover.');
+function score(v){const m=typeof v==='string'&&v.match(/^(\d{1,3})\s*-\s*(\d{1,3})$/);return m?[Number(m[1]),Number(m[2])]:null;}
+function validate(v){
+ const issues=[],eligible=[];
+ if(v.scoreboardCodes.trim().toUpperCase().replace(/\s/g,'')!=='SAG/CAS'&&v.scoreboardCodes.trim().toUpperCase().replace(/\s/g,'')!=='CAS/SAG')issues.push('Scoreboard identity not confirmed by model.');
+ let lastEnd=0;
+ v.segments.forEach((s,i)=>{
+ const n=i+1, local=[];
+ if(!s||typeof s!=='object'){issues.push('Row '+n+': invalid record.');return;}
+ for(const [k,t] of Object.entries(fields)){
+  if(t.type==='integer'&&(!Number.isInteger(s[k])||s[k]<0||s[k]>180))local.push('Invalid '+k);
+  if(t.type==='string'&&(typeof s[k]!=='string'||(t.enum&&!t.enum.includes(s[k]))))local.push('Invalid '+k);
  }
- return [...new Set(issues)];
+ const timeOk=Number.isInteger(s.startOffset)&&Number.isInteger(s.endOffset)&&s.startOffset>=0&&s.endOffset<=180&&s.startOffset<s.endOffset;
+ if(!timeOk)local.push('Invalid clip interval');
+ if(timeOk&&s.startOffset<lastEnd)local.push('Overlap or out of order');
+ if(timeOk)lastEnd=Math.max(lastEnd,s.endOffset);
+ if(['live','partial'].includes(s.kind)){
+  if(teams.slice(0,2).includes(s.offense)&&s.offense===s.defense)local.push('Same team on offense and defense');
+  if(teams.slice(0,2).includes(s.screenerTeam)&&teams.slice(0,2).includes(s.ballHandlerTeam)&&s.screenerTeam!==s.ballHandlerTeam)local.push('Opposing-team screen attribution');
+  if(teams.slice(0,2).includes(s.shooterTeam)&&teams.slice(0,2).includes(s.blockerTeam)&&s.shooterTeam===s.blockerTeam)local.push('Same-team shot/block attribution');
+  if(teams.slice(0,2).includes(s.offense)&&teams.slice(0,2).includes(s.shooterTeam)&&s.shooterTeam!==s.offense)local.push('Shooter/offense mismatch');
+  if(teams.slice(0,2).includes(s.offense)&&teams.slice(0,2).includes(s.ballHandlerTeam)&&s.ballHandlerTeam!==s.offense)local.push('Ball handler/offense mismatch');
+  if(teams.slice(0,2).includes(s.defense)&&teams.slice(0,2).includes(s.blockerTeam)&&s.blockerTeam!==s.defense)local.push('Blocker/defense mismatch');
+  const before=score(s.scoreStart),after=score(s.scoreEnd);
+  if(before&&after){const ds=[after[0]-before[0],after[1]-before[1]];const oi=teams.indexOf(s.offense);
+   if(ds.some(x=>x<0)||ds[0]+ds[1]>4||ds.every(x=>x>0))local.push('Score change incompatible with a single live sequence');
+   if(s.outcome==='made-shot'&&oi<2&&oi>=0&&(ds[oi]<2||ds[oi]>3||ds[1-oi]!==0))local.push('Made-shot outcome disagrees with visible score change or delayed scoreboard');
+   if(['missed-shot','blocked-shot','turnover'].includes(s.outcome)&&ds[0]+ds[1]!==0)local.push('Non-scoring outcome conflicts with score change or delayed scoreboard');
+  }
+  if(s.kind==='live'&&(s.offense==='UNKNOWN'||s.defense==='UNKNOWN'||s.scheme==='unknown'||s.outcome==='unknown'||s.outcome==='not-applicable'))local.push('Live sequence not fully classified');
+ }
+ if(local.length)issues.push('Row '+n+': '+[...new Set(local)].join('; ')+'.');
+ if(!local.length&&s.kind==='live'&&s.scheme!=='not-applicable'&&s.offense!==s.defense&&teams.slice(0,2).includes(s.offense)&&teams.slice(0,2).includes(s.defense))eligible.push({row:n,...s});
+ });
+ return {issues,eligible};
 }
-function comparePasses(first,second){
- const a=sequences(first),b=sequences(second),issues=[];
- if(a.length!==b.length)issues.push('Different sequence counts across the two passes: '+a.length+' vs '+b.length+'.');
- const overlap=(x,y)=>Math.max(0,Math.min(x.end,y.end)-Math.max(x.start,y.start));
- const unmatched=a.filter(x=>!b.some(y=>overlap(x,y)>=Math.min(x.end-x.start,y.end-y.start)*0.5&&Math.abs(x.start-y.start)<=8)).length;
- const unmatchedB=b.filter(x=>!a.some(y=>overlap(x,y)>=Math.min(x.end-x.start,y.end-y.start)*0.5&&Math.abs(x.start-y.start)<=8)).length;
- if(unmatched||unmatchedB)issues.push('Sequence timing disagreement: '+unmatched+' primary and '+unmatchedB+' review sequences without a close match.');
- return issues;
+function compare(a,b){
+ const pairs=[],used=new Set(),issues=[];
+ for(const x of a){const matches=b.map((y,i)=>({y,i,overlap:Math.max(0,Math.min(x.endOffset,y.endOffset)-Math.max(x.startOffset,y.startOffset))})).filter(m=>!used.has(m.i)&&Math.abs(x.startOffset-m.y.startOffset)<=5&&m.overlap>=Math.min(x.endOffset-x.startOffset,m.y.endOffset-m.y.startOffset)*0.5).sort((p,q)=>q.overlap-p.overlap);
+  if(!matches.length)continue;
+  const {y,i}=matches[0];used.add(i);
+  const conflict=['offense','defense','scheme','outcome'].filter(k=>x[k]!==y[k]);
+  if(conflict.length)issues.push('Primary row '+x.row+' / review row '+y.row+': disagreement on '+conflict.join(', ')+'.');
+  pairs.push({primary:x.row,review:y.row,agreement:!conflict.length,conflict});
+ }
+ if(a.length!==pairs.length||b.length!==used.size)issues.push('Unmatched eligible live sequences: '+(a.length-pairs.length)+' primary / '+(b.length-used.size)+' review.');
+ return {pairs,issues};
 }
+function render(v,start){return 'Scoreboard: '+v.scoreboardCodes+'\n'+v.segments.map((s,i)=>{
+ if(!s||typeof s!=='object')return (i+1)+'. Invalid record';
+ const safeTime=n=>Number.isInteger(n)&&n>=0&&n<=180?fmt(start+n):'INVALID';
+ return (i+1)+'. '+safeTime(s.startOffset)+'–'+safeTime(s.endOffset)+' | '+s.kind+'\nGame clock: Q'+s.quarter+' '+s.gameClockStart+'–'+s.gameClockEnd+' | SAG-CAS: '+s.scoreStart+' → '+s.scoreEnd+'\nOffense '+s.offense+' / Defense '+s.defense+' | '+s.scheme+' | '+s.outcome+'\nAction: '+s.action+'\nEvidence: '+s.evidence+'\nUncertainty: '+s.uncertainty;
+ }).join('\n\n')+'\n\nLimitations: '+v.limitations;}
 function authorized(header, secret){if(typeof header!=='string'||!secret)return false;const a=Buffer.from(header),b=Buffer.from('Bearer '+secret);return a.length===b.length&&timingSafeEqual(a,b);}
 module.exports=async function handler(req,res){
  res.setHeader('Cache-Control','no-store');
@@ -51,30 +79,32 @@ module.exports=async function handler(req,res){
  const fmt=n=>Math.floor(n/60)+':'+String(n%60).padStart(2,'0');
  const interval=fmt(start)+'–'+fmt(end);
  try{
- const model='gemini-3.5-flash-lite'; // diagnostic: same model as the successful AI Studio test
+ const model='gemini-3.5-flash-lite';
  const url='https://generativelanguage.googleapis.com/v1beta/models/'+encodeURIComponent(model)+':generateContent';
  const headers={'Content-Type':'application/json','x-goog-api-key':process.env.GEMINI_API_KEY};
- async function generate(parts,timeout,maxOutputTokens){
-   const r=await fetch(url,{method:'POST',headers,body:JSON.stringify({contents:[{parts}],generationConfig:{maxOutputTokens,thinkingConfig:{thinkingLevel:'MINIMAL'}}}),signal:AbortSignal.timeout(timeout)});
-   let data={};try{data=await r.json()}catch{}
-   const status=typeof data.error?.status==='string'&&/^[A-Z_]{1,50}$/.test(data.error.status)?data.error.status:'';
-   const output=(data.candidates||[]).flatMap(c=>c.content?.parts||[]).filter(p=>!p.thought&&typeof p.text==='string').map(p=>p.text).join('\n');
-   return {ok:r.ok,code:r.status,status,output};
- }
- let sample;
- const instructions=prompt+' Analyze only the requested three-minute segment at original video time '+interval+'. Distinguish original video timestamps from segment-relative time; use the displayed game clock and score when legible. For each complete visible possession, state observed defensive alignment and assignment changes, offensive action, ball pressure, help rotations, physicality and outcome. Do not label a single static frame as box-and-one or rover: explain repeated chaser/zone or roaming help behavior; use unknown if insufficient evidence. Separate observed pressure from subjective labels such as nastiness. Identify whether the possession begins or ends outside the segment, and avoid counting replays twice. Report only observed outcomes; no team-wide efficiency or full-match conclusion. Independent match metadata: the source listing is Sagesse vs Club Antonin Sportif on 5 Dec 2026. The expected scoreboard codes are SAG and CAS. CAS maps to Antonine, not Al Riyadi. Treat this mapping as reference metadata, not as evidence that you saw the scoreboard. Begin with SCOREBOARD_CODES: code / code using only the actual visible scoreboard letters, or UNKNOWN / UNKNOWN if not legible. Do not guess from team colors. For each sequence include START_VIDEO_SEC: integer and END_VIDEO_SEC: integer as absolute source seconds, followed by quarter, game clock at start/end when legible, visible score if legible, defense, action, outcome and specific evidence. Do not claim an entire possession when it is interrupted or only partially visible; distinguish deflection from turnover. Do not identify a player by name unless supported by visible evidence or a separately verified roster. If no gameplay is visible, state that clearly.';
  const media={fileData:{fileUri:video},videoMetadata:{startOffset:start+'s',endOffset:end+'s',fps:2}};
- const observerInstructions=instructions+' Perform a separate evidence-first review: prioritize continuous live-play boundaries, visible scoreboard changes and jersey-team consistency. Do not infer unobserved outcomes. If the play is incomplete, explicitly mark it partial. Keep all replay source references inside the selected interval, or state UNKNOWN. Do not use another report or assume the expected count.';
- const requests=await Promise.allSettled([generate([media,{text:instructions}],75000,4096),generate([media,{text:observerInstructions}],75000,4096)]);
- const primary=requests[0].status==='fulfilled'?requests[0].value:null;
- const audit=requests[1].status==='fulfilled'?requests[1].value:null;
- if(!primary?.ok||!primary.output)return res.status(502).json({error:'Primary video analysis failed'+(primary?' (HTTP '+primary.code+' '+primary.status+')':' or timed out')+'. No tactical report generated.'});
- const issues=assessReport(primary.output,start,end).map(x=>'Primary: '+x);
- if(audit?.ok&&audit.output){
-  issues.push(...assessReport(audit.output,start,end).map(x=>'Review: '+x),...comparePasses(primary.output,audit.output));
- }else{issues.push('Second video review unavailable'+(audit?' (HTTP '+audit.code+' '+audit.status+')':'')+'; comparison incomplete.');}
- const review=issues.length?'AUTOMATED CONSISTENCY CHECK: FLAGGED — do not use for scouting.\n'+issues.map(x=>'- '+x).join('\n'):'AUTOMATED CONSISTENCY CHECK: No structural conflicts detected. Both passes use the same model; this is not independent verification.';
- return res.status(200).json({report:'Requested video interval: '+interval+' only. Model: '+model+'.\n\n'+review+'\n\nPRIMARY VIDEO PASS\n'+primary.output+'\n\nSECOND VIDEO PASS (same model, separate request)\n'+(audit?.ok&&audit.output?audit.output:'Unavailable'),model,source:video,start,end,verification:issues.length?'flagged':'unreviewed',issues});
-
- }catch(e){return res.status(502).json({error:'Pilot diagnostic did not complete. No tactical report generated.'});}
+ const instructions='Observe Sagesse vs Club Antonin Sportif only. Expected codes SAG and CAS, but report actual visible scoreboard or UNKNOWN. You are receiving a three-minute video clip beginning at source '+interval.split('–')[0]+'. All startOffset and endOffset fields are INTEGER ELAPSED SECONDS WITHIN THIS CLIP (0 to 180). Example: the fifth second of the clip has offset 5, not an absolute video timestamp or MMSS. The scoreboard game clock is separate. Never guess timing. Mark segments as live only if one complete live possession is visible, partial if cut or unclear, replay if replay, stoppage if no play. Do not include multiple possessions in one row. Record SAG-CAS score before and after in that order as N-N, or UNKNOWN when unreadable. Use actual team codes or UNKNOWN for every player role, NONE when role not present. Never name players or invent jersey numbers. Distinguish transition from established half-court scheme. Only identify box-and-one or rover when repeated movement supports it. Describe observable ball pressure and help defense, not inferred intent. Use UNKNOWN or unknown for unclear evidence. Do not force a count, do not count replays as live, and never extrapolate beyond the selected clip.';
+ async function generate(extra){
+ const r=await fetch(url,{method:'POST',headers,body:JSON.stringify({contents:[{parts:[media,{text:instructions+' '+extra}]}],generationConfig:{maxOutputTokens:8192,thinkingConfig:{thinkingLevel:'MINIMAL'},responseMimeType:'application/json',responseJsonSchema:schema}}),signal:AbortSignal.timeout(75000)});
+ let data={};try{data=await r.json()}catch{}
+ const c=data.candidates?.[0];
+ const output=(c?.content?.parts||[]).filter(p=>!p.thought&&typeof p.text==='string').map(p=>p.text).join('\n');
+ return {ok:r.ok,code:r.status,parsed:r.ok&&c?.finishReason!=='MAX_TOKENS'?parsePass(output):null};
+ }
+ const results=await Promise.allSettled([generate('Focus on tactical alignment and possession outcomes.'),generate('Focus on replay exclusions, team attribution and visible score changes. Make a fresh observation.')]);
+ const p=results[0].status==='fulfilled'?results[0].value:null;
+ const q=results[1].status==='fulfilled'?results[1].value:null;
+ if(!p?.parsed&&!q?.parsed)return res.status(502).json({error:'Neither structured video pass completed. Primary: '+(p?'HTTP '+p.code+' / missing valid JSON':'request failed')+'; review: '+(q?'HTTP '+q.code+' / missing valid JSON':'request failed')+'. No scouting findings generated.'});
+ const issues=[];
+ const vp=p?.parsed?validate(p.parsed):{eligible:[],issues:['Pass unavailable or invalid JSON.']};
+ const vq=q?.parsed?validate(q.parsed):{eligible:[],issues:['Pass unavailable or invalid JSON.']};
+ issues.push(...vp.issues.map(x=>'Primary: '+x),...vq.issues.map(x=>'Review: '+x));
+ const comparison=compare(vp.eligible,vq.eligible);
+ issues.push(...comparison.issues);
+ if(!comparison.pairs.length)issues.push('No eligible live sequences matched.');
+ const matches=comparison.pairs.filter(x=>x.agreement).length;
+ const status=issues.length?'FLAGGED — not for scouting':'STRUCTURALLY CONSISTENT — video accuracy unverified';
+ const report='CourtMind V8 | '+interval+' | '+model+'\n'+status+'\n\nEligible live candidates: '+vp.eligible.length+' primary / '+vq.eligible.length+' review.\nOne-to-one matched sequences: '+comparison.pairs.length+'. Agreements on team, defense and outcome: '+matches+'. Agreement is not measured accuracy. Replays, partials and stoppages are excluded from these counts.\n\n'+(issues.length?issues.map(x=>'- '+x).join('\n'):'No automated structural conflict detected.')+'\n\nPRIMARY PASS\n'+(p?.parsed?render(p.parsed,start):'Unavailable')+'\n\nREVIEW PASS\n'+(q?.parsed?render(q.parsed,start):'Unavailable')+'\n\nBoth passes use the same model; independent footage review remains required.';
+ return res.status(200).json({report,model,source:video,start,end,verification:issues.length?'flagged':'unreviewed',issues});
+ }catch(e){return res.status(502).json({error:'Structured diagnostic failed. No tactical report generated.'});}
 };
