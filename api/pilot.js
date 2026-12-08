@@ -100,12 +100,35 @@ function render(v,start){return 'Scoreboard: '+v.scoreboardCodes+'\n'+v.segments
  const safeTime=n=>Number.isInteger(n)&&n>=0&&n<=180?fmt(start+n):'INVALID';
  return (i+1)+'. '+safeTime(s.startOffset)+'–'+safeTime(s.endOffset)+' | '+s.kind+'\nGame clock: Q'+s.quarter+' '+s.gameClockStart+'–'+s.gameClockEnd+' | SAG-CAS: '+s.scoreStart+' → '+s.scoreEnd+'\nOffense '+s.offense+' / Defense '+s.defense+' | '+s.scheme+' | '+s.outcome+'\nAction: '+s.action+'\nEvidence: '+s.evidence+'\nUncertainty: '+s.uncertainty;
  }).join('\n\n')+'\n\nLimitations: '+v.limitations;}
+function statisticsReport(){
+ const totals={SAG:{},CAS:{}},quarters=[];
+ for(let q=1;q<=4;q++){
+  const rows=scoringReference.filter(e=>e.q===q);
+  const points=team=>rows.filter(e=>e.team===team).reduce((n,e)=>n+e.points,0);
+  quarters.push('Q'+q+': '+points('SAG')+'–'+points('CAS'));
+  for(const e of rows)totals[e.team][e.player]=(totals[e.team][e.player]||0)+e.points;
+ }
+ const leaders=team=>Object.entries(totals[team]).sort((a,b)=>b[1]-a[1]).map(([name,n])=>name+': '+n).join('\n');
+ return 'RECORDED MATCH STATISTICS — FULL GAME ONLY\nSource: user-supplied OrcaScore scoring timeline, 5 December 2026; manually transcribed, not independently authenticated.\nSagesse 84–73 Antonine\n'+quarters.join('\n')+'\nScoring events: '+scoringReference.length+'\n\nSAGESSE POINTS\n'+leaders('SAG')+'\n\nANTONINE POINTS\n'+leaders('CAS')+'\n\nNo tactical or possession findings can be inferred from scoring events alone.';
+}
+async function runPaced(generate,pause,budget=85000,now=Date.now){
+ const deadline=now()+budget;
+ const attempt=async(extra)=>{const remaining=deadline-now();if(remaining<12000)return null;try{return await generate(extra,Math.min(45000,remaining-1500));}catch{return null;}};
+ const primaryPrompt='Focus on tactical alignment and possession outcomes.';
+ const reviewPrompt='Focus on replay exclusions, team attribution and visible score changes. Make a fresh observation.';
+ let p=await attempt(primaryPrompt),q=null,retries=0;
+ if([500,502,503,504].includes(p?.code)&&deadline-now()>16000){await pause(2000);p=await attempt(primaryPrompt);retries++;}
+ if(p?.parsed){await pause(1000);q=await attempt(reviewPrompt);}
+ return {p,q,retries};
+}
 function authorized(header, secret){if(typeof header!=='string'||!secret)return false;const a=Buffer.from(header),b=Buffer.from('Bearer '+secret);return a.length===b.length&&timingSafeEqual(a,b);}
 module.exports=async function handler(req,res){
  res.setHeader('Cache-Control','no-store');
  if(req.method!=='POST'){res.setHeader('Allow','POST');return res.status(405).json({error:'POST required'});}
- if(!process.env.COURTMIND_TEST_TOKEN||!process.env.GEMINI_API_KEY)return res.status(503).json({error:'Pilot is not configured.'});
+ if(!process.env.COURTMIND_TEST_TOKEN)return res.status(503).json({error:'Pilot is not configured.'});
  if(!authorized(req.headers.authorization,process.env.COURTMIND_TEST_TOKEN))return res.status(401).json({error:'Invalid test access token.'});
+ if(req.query?.mode==='statistics')return res.status(200).json({report:statisticsReport(),verification:'statistics-only',videoStatus:'not-requested'});
+ if(!process.env.GEMINI_API_KEY)return res.status(503).json({error:'Video engine is not configured.'});
  const raw=req.query?.start;
  const start=raw===undefined?900:Number(raw);
  if(Array.isArray(raw)||!Number.isInteger(start)||start<0||start>21600)return res.status(400).json({error:'Start time must be a whole number of seconds from 0 to 21600.'});
@@ -118,18 +141,16 @@ module.exports=async function handler(req,res){
  const headers={'Content-Type':'application/json','x-goog-api-key':process.env.GEMINI_API_KEY};
  const media={fileData:{fileUri:video},videoMetadata:{startOffset:start+'s',endOffset:end+'s',fps:2}};
  const instructions='Observe Sagesse vs Club Antonin Sportif only. Expected codes SAG and CAS, but report actual visible scoreboard or UNKNOWN. You are receiving a three-minute video clip beginning at source '+interval.split('–')[0]+'. All startOffset and endOffset fields are INTEGER ELAPSED SECONDS WITHIN THIS CLIP (0 to 180). Example: the fifth second of the clip has offset 5, not an absolute video timestamp or MMSS. The scoreboard game clock is separate. Never guess timing. Mark segments as live only if one complete live possession is visible, partial if cut or unclear, replay if replay, stoppage if no play. Do not include multiple possessions in one row. Record SAG-CAS score before and after in that order as N-N, or UNKNOWN when unreadable. Use actual team codes or UNKNOWN for every player role, NONE when role not present. Never name players or invent jersey numbers. Distinguish transition from established half-court scheme. Only identify box-and-one or rover when repeated movement supports it. Describe observable ball pressure and help defense, not inferred intent. Use UNKNOWN or unknown for unclear evidence. Classify free throw setups as stoppage, with outcome free-throws, never as man-to-man or a live tactical possession. Use a slash between scoreboard codes. Do not force a count, do not count replays as live, and never extrapolate beyond the selected clip.';
- async function generate(extra){
- const r=await fetch(url,{method:'POST',headers,body:JSON.stringify({contents:[{parts:[media,{text:instructions+' '+extra}]}],generationConfig:{maxOutputTokens:8192,thinkingConfig:{thinkingLevel:'MINIMAL'},responseMimeType:'application/json',responseJsonSchema:schema}}),signal:AbortSignal.timeout(75000)});
+ async function generate(extra,timeout){
+ const r=await fetch(url,{method:'POST',headers,body:JSON.stringify({contents:[{parts:[media,{text:instructions+' '+extra}]}],generationConfig:{maxOutputTokens:8192,thinkingConfig:{thinkingLevel:'MINIMAL'},responseMimeType:'application/json',responseJsonSchema:schema}}),signal:AbortSignal.timeout(timeout)});
  let data={};try{data=await r.json()}catch{}
  const c=data.candidates?.[0];
  const output=(c?.content?.parts||[]).filter(p=>!p.thought&&typeof p.text==='string').map(p=>p.text).join('\n');
  return {ok:r.ok,code:r.status,finish:typeof c?.finishReason==='string'?c.finishReason:'UNKNOWN',status:typeof data.error?.status==='string'?data.error.status:'',parsed:r.ok&&c?.finishReason!=='MAX_TOKENS'?parsePass(output):null};
  }
- const results=await Promise.allSettled([generate('Focus on tactical alignment and possession outcomes.'),generate('Focus on replay exclusions, team attribution and visible score changes. Make a fresh observation.')]);
- const p=results[0].status==='fulfilled'?results[0].value:null;
- const q=results[1].status==='fulfilled'?results[1].value:null;
- if(!p?.parsed&&!q?.parsed)return res.status(502).json({error:'Neither structured video pass completed. Primary: '+(p?'HTTP '+p.code+' / missing valid JSON':'request failed')+'; review: '+(q?'HTTP '+q.code+' / missing valid JSON':'request failed')+'. No scouting findings generated.'});
- const failure=x=>x?'HTTP '+x.code+'; finish '+x.finish+(x.status?'; '+x.status:''):'request failed or timed out';
+ const {p,q,retries}=await runPaced(generate,ms=>new Promise(resolve=>setTimeout(resolve,ms)));
+ const failure=x=>x?'HTTP '+x.code+'; finish '+x.finish+(x.status?'; '+x.status:''):'not completed within request budget';
+ if(!p?.parsed&&!q?.parsed)return res.status(200).json({report:'CourtMind V11 — VIDEO UNAVAILABLE\nPrimary: '+failure(p)+'; automatic retries: '+retries+'. No video scouting findings generated.\n\n'+statisticsReport(),verification:'statistics-only',videoStatus:'unavailable',retries});
  const issues=[];
  const vp=p?.parsed?validate(p.parsed):{eligible:[],issues:['Pass unavailable or invalid JSON ('+failure(p)+').']};
  const vq=q?.parsed?validate(q.parsed):{eligible:[],issues:['Pass unavailable or invalid JSON ('+failure(q)+').']};
@@ -140,7 +161,7 @@ module.exports=async function handler(req,res){
  const matches=comparison.pairs.filter(x=>x.agreement).length;
  const status=issues.length?'FLAGGED — not for scouting':'STRUCTURALLY CONSISTENT — video accuracy unverified';
  const refSummary=(label,v)=>label+': '+(v.referenceResults||[]).map(x=>'row '+x.row+' '+x.status+(x.matches.length?' ('+x.matches.map(e=>e.player+' +'+e.points+' at Q'+e.q+' '+e.clock).join(', ')+')':'')).join('; ');
- const report='CourtMind V10 | '+interval+' | '+model+'\n'+status+'\n\nEligible live candidates: '+vp.eligible.length+' primary / '+vq.eligible.length+' review.\nOne-to-one matched sequences: '+comparison.pairs.length+'. Agreements on team, defense and outcome: '+matches+'. Agreement is not measured accuracy. Replays, partials and stoppages are excluded from these counts.\n\n'+(issues.length?issues.map(x=>'- '+x).join('\n'):'No automated structural conflict detected.')+'\n\nSCORING REFERENCE (user-supplied OrcaScore timeline; 3-second clock tolerance; scoring events only)\n'+refSummary('Primary',vp)+'\n'+refSummary('Review',vq)+'\nScore compatibility is not verification of defense or non-scoring actions.\n\nPRIMARY PASS\n'+(p?.parsed?render(p.parsed,start):'Unavailable')+'\n\nREVIEW PASS\n'+(q?.parsed?render(q.parsed,start):'Unavailable')+'\n\nBoth passes use the same model; independent footage review remains required.';
+ const report='CourtMind V11 | '+interval+' | '+model+'\n'+status+'\nAutomatic retries: '+retries+'\n\nEligible live candidates: '+vp.eligible.length+' primary / '+vq.eligible.length+' review.\nOne-to-one matched sequences: '+comparison.pairs.length+'. Agreements on team, defense and outcome: '+matches+'. Agreement is not measured accuracy. Replays, partials and stoppages are excluded from these counts.\n\n'+(issues.length?issues.map(x=>'- '+x).join('\n'):'No automated structural conflict detected.')+'\n\nSCORING REFERENCE (user-supplied OrcaScore timeline; 3-second clock tolerance; scoring events only)\n'+refSummary('Primary',vp)+'\n'+refSummary('Review',vq)+'\nScore compatibility is not verification of defense or non-scoring actions.\n\nPRIMARY PASS\n'+(p?.parsed?render(p.parsed,start):'Unavailable')+'\n\nREVIEW PASS\n'+(q?.parsed?render(q.parsed,start):'Unavailable')+'\n\nBoth passes use the same model; independent footage review remains required.';
  return res.status(200).json({report,model,source:video,start,end,verification:issues.length?'flagged':'unreviewed',issues});
  }catch(e){return res.status(502).json({error:'Structured diagnostic failed. No tactical report generated.'});}
 };
